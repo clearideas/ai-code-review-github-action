@@ -18,7 +18,14 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: "24"
-          cache: "npm"
+
+      - name: Check public npm package age
+
+        env:
+
+          NPM_RELEASE_AGE_DAYS: "3"
+
+        run: node scripts/check-npm-release-age.mjs
 
       - name: Install dependencies
         run: npm ci

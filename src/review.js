@@ -106,6 +106,7 @@ function runGit(args, options = {}) {
   return execFileSync('git', args, {
     encoding: 'utf8',
     cwd: options.cwd,
+    maxBuffer: parsePositiveInt(process.env.GIT_MAX_BUFFER_BYTES, 64 * 1024 * 1024),
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trimEnd()
 }
