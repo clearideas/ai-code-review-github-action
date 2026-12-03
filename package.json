@@ -1,14 +1,21 @@
 {
     "name": "ai-code-review-github-action",
-    "version": "1.2.4",
+    "version": "1.4.0",
     "description": "AI-powered code review GitHub Action",
     "main": "src/review.js",
     "scripts": {
         "review:local": "node src/review.js --local",
         "build": "esbuild src/review.js --bundle --platform=node --target=node24 --format=cjs --outfile=dist/index.js --banner:js=\"#!/usr/bin/env node\" --external:node:fs --external:node:path --external:node:stream --external:node:util --external:node:crypto --external:node:http --external:node:https --external:node:url --external:node:os --external:node:child_process",
-        "test": "echo \"Error: no test specified\" && exit 1"
+        "test": "node test/run.mjs",
+        "test:dist": "node test/run.mjs --dist",
+        "test:known-issues": "node test/run.mjs --strict test/known-issues.test.mjs",
+        "test:watch": "node test/run.mjs --watch",
+        "verify": "npm run build && npm test && npm run test:dist",
+        "eval": "node test/eval/run-eval.mjs",
+        "eval:dry": "node test/eval/run-eval.mjs --dry-run"
     },
     "dependencies": {
+        "@anthropic-ai/sdk": "^1.3.0",
         "@octokit/rest": "^20.0.2",
         "openai": "^4.57.0"
     },
@@ -17,6 +24,8 @@
         "ai",
         "code-review",
         "openai",
+        "anthropic",
+        "claude",
         "clearideas"
     ],
     "license": "MIT",

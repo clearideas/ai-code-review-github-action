@@ -1,10 +1,10 @@
 # AI Code Review Action
 
-Automated AI-powered code review using OpenAI GPT models for GitHub pull requests.
+Automated AI-powered code review for GitHub pull requests, using OpenAI GPT or Anthropic Claude models.
 
 ## Features
 
-- 🤖 AI-powered code analysis using OpenAI Responses API
+- 🤖 AI-powered code analysis with OpenAI (Responses API) or Anthropic (Messages API) models
 - 🔒 Secure handling of sensitive files and data
 - 📊 Configurable severity levels and failure conditions
 - 💬 Automatic PR comments with findings
@@ -13,13 +13,14 @@ Automated AI-powered code review using OpenAI GPT models for GitHub pull request
 - 🎯 More stable reruns with deterministic review settings and completeness guidance
 - 🧱 Structured JSON output from the Responses API for reliable parsing
 - 📚 Repository-specific review instructions through a workflow input
+- ✨ **NEW in v1.4.0:** Anthropic Claude models: set `ai_model` to a `claude-*` model and provide `anthropic_api_key`
 - ✨ **NEW in v1.2.0:** Refined AI prompt reduces false positives and improves severity classification
 - ✨ **NEW in v1.1.0:** Robust plain-text parsing eliminates JSON encoding issues
 
 
 ## Usage
 
-Add this to your repository's `.github/workflows/ai-code-review.yml`:
+These examples use the `v1.4.0` tag and work once that release is published. Add the workflow to `.github/workflows/ai-code-review.yml`.
 
 ```yaml
 name: AI Code Review
@@ -31,7 +32,6 @@ on:
 permissions:
   contents: read
   pull-requests: write
-  checks: write
 
 jobs:
   review:
@@ -39,12 +39,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: AI Code Review
-        uses: clearideas/ai-code-review-github-action@latest
+        uses: clearideas/ai-code-review-github-action@v1.4.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           openai_api_key: ${{ secrets.OPENAI_API_KEY }}
           # Optional customization:
-          ai_model: 'gpt-5.5'
+          ai_model: 'gpt-6-luna'
           max_diff_chars: '180000'
           max_review_files: '100'
           max_output_tokens: '6000'
@@ -62,10 +62,26 @@ jobs:
           path: ai-review-report-*.json
 ```
 
+### Using an Anthropic (Claude) model
+
+Any `claude-*` model is sent to Anthropic automatically; provide `anthropic_api_key` instead of `openai_api_key`:
+
+```yaml
+      - name: AI Code Review
+        uses: clearideas/ai-code-review-github-action@v1.4.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          ai_model: 'claude-sonnet-5-5'
+```
+
+Only the key for the provider in use is required. If both keys are configured, the model name still decides which provider is called. Set `ai_provider` explicitly (`openai` or `anthropic`) only when the model name does not follow the usual naming, for example behind a gateway that aliases models.
+
+`reasoning_effort` and `max_output_tokens` apply to both providers. The action reads Claude's capabilities from Anthropic's Models API and uses the supported effort level or an extended-thinking budget of up to approximately 2k, 6k, or 16k tokens for low, medium, or high. When a model caps the combined budget, the action reserves room for review output first. It uses JSON-schema output where supported.
+
 ### Version Options
 
-- **`@latest`** - Always use the newest version (recommended for most users)
-- **`@v1.2.4`** - Pin to a specific version (recommended for production environments)
+Pin workflows to a published version tag or commit SHA. Pushing a version tag triggers the release workflow.
 
 ## Local Review
 
@@ -77,12 +93,15 @@ npm run review:local
 
 Requirements:
 
-- `OPENAI_API_KEY` must be set in your shell
+- `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` when reviewing with a Claude model) must be set in your shell
+- Node.js 24
 - the current directory must be a git repository
 
 Optional environment variables:
 
 - `BASE_REF` - base ref for the diff range, defaults to `origin/main`
+- `INPUT_AI_MODEL` sets the model. For example, run `INPUT_AI_MODEL=claude-sonnet-5-5 npm run review:local`.
+- `GIT_MAX_BUFFER_BYTES` sets the local Git subprocess buffer and defaults to 64 MiB.
 
 The local run writes the same JSON report artifact to the repo root and exits non-zero when blocking severities are found.
 It also prints the JSON report to stdout between `AI_REVIEW_JSON_START` and `AI_REVIEW_JSON_END` markers for easy agent/tool consumption.
@@ -91,9 +110,11 @@ It also prints the JSON report to stdout between `AI_REVIEW_JSON_START` and `AI_
 
 | Input | Description | Required | Default |
 |-------|-------------|----------|---------|
-| `github_token` | GitHub token for API access | Yes | `${{ secrets.GITHUB_TOKEN }}` |
-| `openai_api_key` | OpenAI API key | Yes | - |
-| `ai_model` | OpenAI model to use | No | `gpt-5.5` |
+| `github_token` | GitHub token for API access | Yes | - |
+| `openai_api_key` | OpenAI API key | When using an OpenAI model | - |
+| `anthropic_api_key` | Anthropic API key | When using a Claude model | - |
+| `ai_provider` | `openai` or `anthropic`; when empty, `claude-*` models use Anthropic and everything else OpenAI | No | auto |
+| `ai_model` | Review model, such as `gpt-6-luna` or `claude-sonnet-5-5` | No | `gpt-6-luna` |
 | `max_diff_chars` | Max characters in diff | No | `180000` |
 | `max_review_files` | Max changed files to fetch from the PR | No | `100` |
 | `max_output_tokens` | Max model output tokens for the review | No | `6000` |
@@ -117,21 +138,74 @@ with:
 
 ## Setup
 
-1. **Add OpenAI API Key**: Add `OPENAI_API_KEY` to your repository secrets
+1. **Add an API Key**: Add `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` for Claude models) to your repository secrets
 2. **GitHub Token**: The action uses `${{ secrets.GITHUB_TOKEN }}` which is automatically available in all GitHub workflows
 3. **Create Workflow**: Create the workflow file as shown above
 4. The action will automatically run on pull requests
 
-**Note:** Make sure to include both `github_token` and `openai_api_key` in your workflow's `with:` section.
+**Note:** Make sure to include `github_token` and the API key for your provider (`openai_api_key` or `anthropic_api_key`) in your workflow's `with:` section.
 
 ## Security
 
-- Sensitive files are automatically excluded from AI analysis
-- Secrets are redacted before sending to AI
-- Only safe file types are reviewed
-- All data handling follows security best practices
+- Sensitive files (`.env*`, key material, `secrets/`, lockfiles, build output) are excluded from AI analysis
+- The action redacts recognized credentials in the diff, PR title and description, and repository review instructions before sending them to the model. The rules cover common provider keys, JWTs, URL passwords, literal credential assignments, PEM blocks, and long high-entropy string literals.
+- A credential **added** by the pull request is reported as a `security` finding with its file and line, even though the model never sees the value. Treat it as compromised and rotate it.
+- Only recognised code and config file types are reviewed
+- OpenAI responses are requested with `store: false`; the action refuses to continue if the model rejects that setting. Anthropic's Messages API has no per-request retention setting, so this protection is OpenAI-only: for Claude models, data retention is governed by your Anthropic account's policy
+
+### Behaviour on errors
+
+The action fails (non-zero exit) rather than reporting a clean review when it cannot complete:
+
+- the model's output was cut off by `max_output_tokens` even after one automatic retry with double the budget (raise `max_output_tokens`, lower `reasoning_effort`, or reduce `max_diff_chars`)
+- the model's output could not be parsed
+- the model refused to review the change
+- the selected model's provider key is missing (a `claude-*` model needs `anthropic_api_key`, anything else `openai_api_key`)
+- the workflow was not triggered by a pull request and no `PR_NUMBER` environment variable is set (the PR number is never guessed from a branch name)
+
+## Development & Testing
+
+The test suite runs the real action (both `src/review.js` and the bundled `dist/index.js`) against mocked GitHub, OpenAI and Anthropic APIs. No credentials are needed.
+
+```bash
+npm ci
+npm test                  # behaviour tests against src/
+npm run test:dist         # the same tests against the committed dist/index.js
+npm run verify            # build + both test runs (do this before committing)
+npm run test:known-issues # acceptance tests for planned enhancements (see docs/ENHANCEMENTS.md)
+OPENAI_API_KEY=sk-... npm run eval -- --runs 3   # review-quality evaluation against a real model
+ANTHROPIC_API_KEY=sk-ant-... npm run eval -- --model claude-sonnet-5-5 --runs 3
+```
+
+Model access lives in `src/model.js` (provider selection, the shared retry on truncated output) and `src/providers/` (one file per provider: request shape, error handling, response normalisation). `src/review.js` itself is provider-neutral.
+
+See [test/README.md](test/README.md) for how the harness works and how to add tests or evaluation cases, [docs/ENHANCEMENTS.md](docs/ENHANCEMENTS.md) for the detailed findings behind each planned change, and [docs/ROADMAP.md](docs/ROADMAP.md) for the sequencing of the outstanding work and the decisions still open.
 
 ## Changelog
+
+### v1.4.0
+
+**Anthropic Claude support:**
+- 🤖 **Model support** — Set `ai_model` to a supported `claude-*` model and provide `anthropic_api_key` for Claude reviews. The default OpenAI model is `gpt-6-luna`.
+- 🧭 **Provider selection**: `claude-*` routes to Anthropic, everything else to OpenAI; the optional `ai_provider` input overrides this
+- 🧠 **Capability-aware requests**: the model's capabilities are read from Anthropic's Models API, so `reasoning_effort` maps to the effort level or an extended-thinking budget and structured output is used only where supported, with no model list to maintain; if the capabilities cannot be read, rejected options are dropped one at a time and the call retried
+- 🛑 **Same guarantees**: truncated output is retried with a doubled budget, refusals and incomplete responses fail the run, and secrets are redacted before the diff leaves the action, whichever provider is used
+- 🧱 **Provider modules**: model access moved out of `src/review.js` into `src/model.js` and `src/providers/{openai,anthropic}.js` (the first step of ENH-21)
+- 🧪 **Golden request tests**: the exact request sent to each provider is pinned, so prompt or parameter drift is caught by `npm test`
+- 📋 The report now records `provider`, token `usage`, and options skipped because the model does not support them
+- 🔐 Note: the `store: false` retention guard is OpenAI-only; Anthropic's API has no per-request equivalent (see Security)
+
+### v1.3.0
+
+**Reliability fixes (see `docs/ENHANCEMENTS.md`, ENH-01 to ENH-05):**
+- 🛑 **Truncated model output no longer passes the check**: responses cut off by `max_output_tokens` are retried with a larger budget, then fail loudly instead of being reported as "No issues found"
+- 🔁 **Safer model compatibility retry**: only the option the API rejects is removed; `store: false` is never dropped silently; the options used are recorded in the report
+- 🔐 **Rewritten secret redaction**: explicit rules for AWS, GitHub, OpenAI/Anthropic, Stripe, Slack, Google, JWTs, URL passwords and credential assignments; file paths, identifiers and hashes are no longer destroyed; credentials added in the diff are reported as `security` findings
+- 🎯 **PR number is never guessed from a branch name**: a branch such as `2024-hotfix` no longer causes PR #2024 to be reviewed
+- 💬 **Only the bot's own comment is updated**: a human comment quoting the marker is left alone
+- 🙅 **Model refusals are reported as refusals**
+- 🧪 **Test suite and CI**: behaviour tests against `src/` and `dist/`, a review-quality evaluation harness, and a CI check that `dist/` is up to date
+- 🧹 `.gitignore`: `dist/index.js` is now correctly un-ignored (`dist/*` instead of `dist`)
 
 ### v1.2.4
 

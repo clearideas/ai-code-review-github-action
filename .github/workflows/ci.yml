@@ -25,6 +25,25 @@ jobs:
       - name: Build action
         run: npm run build
 
+      - name: Check dist/ is up to date with src/
+        run: |
+          if ! git diff --quiet -- dist/; then
+            echo "::error::dist/index.js is stale. Run 'npm run build' and commit the result."
+            git diff --stat -- dist/
+            exit 1
+          fi
+
+      - name: Test (src)
+        run: npm test
+
+      - name: Test (bundled dist)
+        run: npm run test:dist
+
+      - name: Validate evaluation harness (no API calls)
+        run: |
+          npm run eval:dry
+          npm run eval:dry -- --model claude-sonnet-5-5
+
       - name: Validate action.yml
         uses: actions/github-script@v7
         with:
