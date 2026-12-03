@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { Octokit } from '@octokit/rest'
-import { OpenAI } from 'openai'
+import { resolveProvider, createProvider, generateReview } from './model.js'
 
 const isLocalMode = process.argv.includes('--local')
 
@@ -10,7 +10,10 @@ const {
   INPUT_GITHUB_TOKEN: GITHUB_TOKEN,
   INPUT_OPENAI_API_KEY,
   OPENAI_API_KEY,
-  INPUT_AI_MODEL: AI_MODEL = 'gpt-5.5',
+  INPUT_ANTHROPIC_API_KEY,
+  ANTHROPIC_API_KEY,
+  INPUT_AI_PROVIDER,
+  INPUT_AI_MODEL: AI_MODEL = 'gpt-6-luna',
   INPUT_MAX_DIFF_CHARS: MAX_DIFF_CHARS = '180000',
   INPUT_MAX_REVIEW_FILES: MAX_REVIEW_FILES = '100',
   INPUT_MAX_OUTPUT_TOKENS: MAX_OUTPUT_TOKENS = '6000',
@@ -21,9 +24,13 @@ const {
   GITHUB_REPOSITORY,
 } = process.env
 
-const REVIEW_OPENAI_API_KEY = INPUT_OPENAI_API_KEY || OPENAI_API_KEY
+// Claude models are served by Anthropic, everything else by OpenAI, unless
+// ai_provider says otherwise. Only the selected provider's key is required.
+const AI_PROVIDER = resolveProvider(INPUT_AI_PROVIDER, AI_MODEL)
+const PROVIDER_API_KEY =
+  AI_PROVIDER === 'anthropic' ? INPUT_ANTHROPIC_API_KEY || ANTHROPIC_API_KEY : INPUT_OPENAI_API_KEY || OPENAI_API_KEY
 
-if (!REVIEW_OPENAI_API_KEY) throw new Error('Missing openai_api_key input')
+if (!PROVIDER_API_KEY) throw new Error(`Missing ${AI_PROVIDER}_api_key input (model "${AI_MODEL}" is served by ${AI_PROVIDER})`)
 if (!isLocalMode && !GITHUB_TOKEN) throw new Error('Missing github_token input')
 if (!isLocalMode && (!GITHUB_REPOSITORY || !GITHUB_REPOSITORY.includes('/'))) {
   throw new Error('Missing or invalid GITHUB_REPOSITORY (expected owner/repo)')
@@ -42,23 +49,22 @@ if (!isLocalMode && process.env.GITHUB_EVENT_PATH) {
   }
 }
 
-// Fallback to parsing from GITHUB_REF
+// Fallbacks: the merge ref of a pull_request run, or an explicit PR_NUMBER.
+// Branch names are deliberately NOT parsed: a branch called "2024-hotfix"
+// would otherwise be treated as PR #2024 and get that PR's review comment.
 if (!isLocalMode && !prNumber) {
-  prNumber = parseInt(
-    process.env.GITHUB_REF?.match(/refs\/pull\/(\d+)\/merge/)?.[1] ||
-      process.env.GITHUB_REF_NAME ||
-      process.env.PR_NUMBER ||
-      '',
-    10,
-  )
+  const candidate = process.env.GITHUB_REF?.match(/^refs\/pull\/(\d+)\/merge$/)?.[1] || process.env.PR_NUMBER
+  if (candidate && /^\d+$/.test(candidate.trim())) prNumber = parseInt(candidate, 10)
 }
 
 if (!isLocalMode && !Number.isInteger(prNumber)) {
-  throw new Error('Unable to determine pull request number from GitHub event or environment')
+  throw new Error(
+    'Unable to determine pull request number: run this action on a pull_request event, or set PR_NUMBER explicitly',
+  )
 }
 
 const octo = isLocalMode ? null : new Octokit({ auth: GITHUB_TOKEN })
-const openai = new OpenAI({ apiKey: REVIEW_OPENAI_API_KEY })
+const provider = createProvider(AI_PROVIDER, { apiKey: PROVIDER_API_KEY })
 const maxDiffChars = parsePositiveInt(MAX_DIFF_CHARS, 180000)
 const maxReviewFiles = Math.min(parsePositiveInt(MAX_REVIEW_FILES, 100), 100)
 const maxOutputTokens = parsePositiveInt(MAX_OUTPUT_TOKENS, 6000)
@@ -112,7 +118,7 @@ function runGit(args, options = {}) {
 }
 
 function cleanInstructions(text, maxChars) {
-  return truncate(sanitizeDiff(text.trim()), maxChars)
+  return truncate(redactSecrets(text.trim()).text, maxChars)
 }
 
 function getReviewInstructions() {
@@ -256,34 +262,135 @@ function getLocalReviewContext() {
   }
 }
 
-// Conservative redaction of obvious secrets only
-function sanitizeDiff(diffText) {
-  let sanitized = diffText
+// ---------------------------------------------------------------------------
+// Secret redaction
+//
+// Runs over the diff before it is sent to the model. Each rule is a specific
+// credential format; there is deliberately no "any long string" rule, because
+// that destroyed file paths, identifiers and hashes. Diff headers are never
+// touched. Redactions on added lines are returned so the action can report
+// them as findings itself: the model never sees the secret, so it can't.
+// ---------------------------------------------------------------------------
+const SECRET_RULES = [
+  { kind: 'AWS_KEY', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+  { kind: 'GITHUB_TOKEN', pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b/g },
+  { kind: 'GITHUB_TOKEN', pattern: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/g },
+  // OpenAI / Anthropic style keys (sk-..., sk-proj-..., sk-ant-...)
+  { kind: 'API_KEY', pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
+  // Stripe live/test secret & restricted keys
+  { kind: 'STRIPE_KEY', pattern: /\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
+  { kind: 'SLACK_TOKEN', pattern: /\bxox[abeprs]-[A-Za-z0-9-]{10,}\b/g },
+  { kind: 'GOOGLE_API_KEY', pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { kind: 'JWT', pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g },
+  // Password embedded in a URL: scheme://user:password@host
+  { kind: 'URL_PASSWORD', pattern: /\b([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)([^\s@/]+)@/gi, replace: '$1[REDACTED_URL_PASSWORD]@' },
+  // AWS secret access key next to something that names it
+  { kind: 'AWS_SECRET', pattern: /(aws[_-]?secret[_-]?(?:access[_-]?)?key\s*[:=]\s*["']?)([A-Za-z0-9/+=]{40})\b/gi, replace: '$1[REDACTED_AWS_SECRET]' },
+  // Literal credential assignment: password = "...", api_key: '...', etc.
+  {
+    kind: 'CREDENTIAL',
+    pattern: /((?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["'])([^"'\s]{8,})(["'])/gi,
+    replace: (m, prefix, value, suffix) =>
+      /[${}<>]|^process\.|^env\b|^\[REDACTED_[A-Z_]+\]$/i.test(value) ? m : `${prefix}[REDACTED_CREDENTIAL]${suffix}`,
+  },
+  // Quoted high-entropy token: 32+ chars of base64-ish text mixing upper, lower and digits.
+  // Paths, hex hashes and identifiers don't match (no slashes needed, hex lacks upper-case).
+  {
+    kind: 'LONG_SECRET',
+    pattern: /(["'])([A-Za-z0-9+/=_-]{32,})\1/g,
+    replace: (m, quote, value) =>
+      /[A-Z]/.test(value) && /[a-z]/.test(value) && /\d/.test(value) && !value.includes('/') ? `${quote}[REDACTED_LONG_SECRET]${quote}` : m,
+  },
+]
+const PEM_BEGIN = /-----BEGIN ([A-Z0-9 ]+)-----/
+const PEM_END = /-----END [A-Z0-9 ]+-----/
+const DIFF_HEADER = /^(diff --git |index [0-9a-f]|--- (a\/|\/dev\/null)|\+\+\+ (b\/|\/dev\/null)|@@ |(old|new|deleted|similarity|rename) )/
 
-  // Only redact very obvious secret patterns to avoid breaking code
+function redactLine(line) {
+  const kinds = []
+  let out = line
+  for (const rule of SECRET_RULES) {
+    const before = out
+    out = out.replace(rule.pattern, rule.replace ?? `[REDACTED_${rule.kind}]`)
+    if (out !== before) kinds.push(rule.kind)
+  }
+  return { line: out, kinds }
+}
 
-  // PEM blocks (clear delimiters)
-  sanitized = sanitized.replace(
-    /-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g,
-    '[REDACTED_PEM_BLOCK]',
-  )
+/**
+ * Redact credentials from text (a unified diff or free text).
+ * Returns the redacted text plus, for diff input, the added lines where
+ * something was removed: [{ file, line, kind }].
+ */
+function redactSecrets(text, { diff = false } = {}) {
+  const redactions = []
+  let file = null
+  let newLine = 0
+  let inHunk = false
+  let oldPem = false
+  let newPem = false
 
-  // AWS Access Key IDs (very specific format)
-  sanitized = sanitized.replace(/AKIA[0-9A-Z]{16}/g, '[REDACTED_AWS_KEY]')
-
-  // GitHub tokens (all known prefixes)
-  sanitized = sanitized.replace(/gh[a-z]{1,3}_[A-Za-z0-9_-]{20,}/gi, '[REDACTED_GITHUB_TOKEN]')
-
-  // Long base64-looking strings (likely secrets, 40+ chars)
-  sanitized = sanitized.replace(/[A-Za-z0-9\/+=]{40,}/g, match => {
-    // Only redact if it looks like a standalone secret (not code)
-    if (/^[A-Za-z0-9\/+=]+$/.test(match) && match.length >= 40) {
-      return '[REDACTED_LONG_STRING]'
+  const lines = text.split('\n').map(raw => {
+    if (diff && DIFF_HEADER.test(raw)) {
+      if (raw.startsWith('diff --git ') || raw.startsWith('--- ')) {
+        file = null
+        inHunk = false
+        oldPem = false
+        newPem = false
+      }
+      if (raw.startsWith('+++ ')) file = raw.match(/^\+\+\+ b\/(.+)$/)?.[1] ?? null
+      const hunk = raw.match(/^(@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@)(.*)$/)
+      if (hunk) {
+        inHunk = true
+        newLine = parseInt(hunk[2], 10)
+        return hunk[1] + redactLine(hunk[3]).line
+      }
+      return raw
     }
-    return match
+    const prefix = inHunk && /^[ +-]/.test(raw) ? raw[0] : ''
+    const body = prefix ? raw.slice(1) : raw
+    const lineNo = prefix === '+' || prefix === ' ' ? newLine : null
+    if (prefix === '+' || prefix === ' ') newLine++
+
+    const pemLabel = body.match(PEM_BEGIN)?.[1]
+    const onOldSide = prefix !== '+'
+    const onNewSide = prefix !== '-'
+    if (pemLabel || (onOldSide && oldPem) || (onNewSide && newPem)) {
+      const endsPem = PEM_END.test(body)
+      if (onOldSide) oldPem = !endsPem && Boolean(oldPem || pemLabel)
+      if (onNewSide) newPem = !endsPem && Boolean(newPem || pemLabel)
+      if (prefix === '+' && pemLabel?.endsWith('PRIVATE KEY')) {
+        redactions.push({ file, line: lineNo, kind: 'PEM_BLOCK' })
+      }
+      return prefix + '[REDACTED_PEM_BLOCK]'
+    }
+
+    const redacted = redactLine(body)
+    if (prefix === '+' && redacted.kinds.length) {
+      for (const kind of redacted.kinds) redactions.push({ file, line: lineNo, kind })
+    }
+    return prefix + redacted.line
   })
 
-  return sanitized
+  return { text: lines.join('\n'), redactions }
+}
+
+/** Deterministic findings for credentials that were redacted from added lines. */
+function secretFindings(redactions) {
+  const seen = new Set()
+  return redactions
+    .filter(r => r.file && !seen.has(`${r.file}:${r.line}:${r.kind}`) && seen.add(`${r.file}:${r.line}:${r.kind}`))
+    .map(r => ({
+      file: r.file,
+      line: r.line,
+      severity: 'security',
+      title: `Hardcoded credential committed (${r.kind.toLowerCase().replace(/_/g, ' ')})`,
+      detail:
+        'A value matching a known credential format was added in this change. It was redacted before AI review, ' +
+        'so the AI reviewer did not see it. Committed credentials must be treated as compromised.',
+      suggestion: 'Remove the value from the code, load it from a secret store or environment variable, and rotate the credential.',
+      tags: ['secret', 'security'],
+    }))
 }
 
 function formatUnifiedPatch(files, maxChars) {
@@ -318,23 +425,6 @@ function formatUnifiedPatch(files, maxChars) {
       originalDiffChars: out.length,
       maxDiffChars: maxChars,
     },
-  }
-}
-
-async function createReviewResponse(params) {
-  try {
-    return await openai.responses.create(params)
-  } catch (error) {
-    const message = `${error.message || ''} ${error.error?.message || ''}`
-    const unsupportedFastOption =
-      /reasoning|max_output_tokens|temperature|store/i.test(message) &&
-      /unsupported|unknown|invalid|not supported|unrecognized/i.test(message)
-
-    if (!unsupportedFastOption) throw error
-
-    console.warn('Fast response options were not accepted by this model; retrying with compatibility options.')
-    const { reasoning, max_output_tokens, temperature, store, ...compatParams } = params
-    return openai.responses.create(compatParams)
   }
 }
 
@@ -539,7 +629,6 @@ const reviewResponseSchema = {
 }
 
 function normalizeReview(parsed) {
-  const issues = Array.isArray(parsed.issues) ? parsed.issues : []
   return {
     summary: typeof parsed.summary === 'string' && parsed.summary.trim()
       ? parsed.summary.trim()
@@ -547,8 +636,8 @@ function normalizeReview(parsed) {
     overall_risk: ['low', 'medium', 'high', 'critical'].includes(parsed.overall_risk)
       ? parsed.overall_risk
       : 'low',
-    issues: issues
-      .filter(issue => issue && typeof issue === 'object')
+    issues: parsed.issues
+      .filter(issue => issue && typeof issue === 'object' && !Array.isArray(issue))
       .map(issue => ({
         file: typeof issue.file === 'string' && issue.file.trim() ? issue.file.trim() : 'unknown',
         line: Number.isInteger(issue.line) ? issue.line : null,
@@ -569,13 +658,31 @@ function normalizeReview(parsed) {
   }
 }
 
+const LEGACY_MARKER_PATTERN = /^[ \t]*\*{0,2}\[(SECURITY|CRITICAL|HIGH|MEDIUM|LOW|INFO)\]\*{0,2}[ \t]*\S/im
+
 function parseReviewResponse(text) {
+  let parsed
   try {
-    return normalizeReview(JSON.parse(text))
+    parsed = JSON.parse(text)
   } catch (error) {
-    console.warn('Structured review JSON parse failed, falling back to text parser:', error.message)
-    return extractIssuesFromText(text)
+    // The plain-text parser only makes sense for the legacy "[SEVERITY] title - file:line"
+    // format. Running it on broken JSON finds no markers and would report a clean review.
+    const legacy = LEGACY_MARKER_PATTERN.test(text) ? extractIssuesFromText(text) : null
+    if (!legacy?.issues.length) {
+      throw new Error(`AI response was not valid JSON (${error.message}) and is not in the legacy text format`)
+    }
+    console.warn('Structured review JSON parse failed, falling back to legacy text parser:', error.message)
+    return legacy
   }
+
+  if (typeof parsed?.summary !== 'string' || typeof parsed.overall_risk !== 'string' || !Array.isArray(parsed.issues)) {
+    throw new Error('AI review JSON must contain a summary, overall_risk, and issues array')
+  }
+  const review = normalizeReview(parsed)
+  if (parsed.issues.length && !review.issues.length) {
+    throw new Error('AI review JSON contained no valid issue objects')
+  }
+  return review
 }
 
 function getReviewPrompt(prTitle, prBody, diff, reviewInstructions = '') {
@@ -614,7 +721,7 @@ Unified Diff (truncated if large):
 ${diff}
 `
 
-  return `${system}${repoContext}\n\nUser Request:\n${user}`
+  return { system: `${system}${repoContext}`, user }
 }
 
 function printLocalJsonReport(report) {
@@ -678,8 +785,12 @@ function printLocalSummary(parsed, reportPath, report = null) {
       }
     }
 
-    const redactedDiff = sanitizeDiff(reviewContext.diff)
-    const truncatedDiff = truncateWithMetadata(redactedDiff, maxDiffChars)
+    const redaction = redactSecrets(reviewContext.diff, { diff: true })
+    const secretIssues = secretFindings(redaction.redactions)
+    if (secretIssues.length) {
+      console.log(`🔑 Redacted ${redaction.redactions.length} credential(s) from the diff; reporting ${secretIssues.length} as findings`)
+    }
+    const truncatedDiff = truncateWithMetadata(redaction.text, maxDiffChars)
     const diff = truncatedDiff.text
     const diffMetadata = {
       ...reviewContext.diffMetadata,
@@ -704,6 +815,7 @@ function printLocalSummary(parsed, reportPath, report = null) {
         parsed,
         timestamp: new Date().toISOString(),
         model: AI_MODEL,
+        provider: AI_PROVIDER,
         mode: isLocalMode ? 'local' : 'github-action',
         diff_metadata: diffMetadata,
       }
@@ -716,42 +828,36 @@ function printLocalSummary(parsed, reportPath, report = null) {
       process.exit(0)
     }
 
-    console.log('🤖 AI Model being used:', AI_MODEL)
+    console.log('🤖 AI Model being used:', AI_MODEL, `(${AI_PROVIDER})`)
     if (reviewContext.reviewInstructions) {
       console.log('📚 Loaded repository-specific review instructions')
     }
-    console.log('🔄 Using responses API with structured review output...')
-    const ai = await createReviewResponse({
+    console.log('🔄 Requesting structured review output...')
+    const result = await generateReview(provider, {
       model: AI_MODEL,
-      input: getReviewPrompt(reviewContext.title, reviewContext.body, diff, reviewContext.reviewInstructions),
+      prompt: getReviewPrompt(
+        redactSecrets(reviewContext.title).text,
+        redactSecrets(reviewContext.body).text,
+        diff,
+        reviewContext.reviewInstructions,
+      ),
+      schema: reviewResponseSchema,
+      maxOutputTokens,
+      reasoningEffort,
       temperature: 0,
-      max_output_tokens: maxOutputTokens,
-      reasoning: { effort: reasoningEffort },
-      store: false,
-      text: {
-        format: {
-          type: 'json_schema',
-          name: 'ai_code_review',
-          strict: true,
-          schema: reviewResponseSchema,
-        },
-      },
     })
-    console.log('✅ Responses API call succeeded')
-
-    // Extract content from responses API format
-    const text = ai.output_text || ai.response?.content || ai.content
-    
-    if (!text || text.trim() === '') {
-      console.error('❌ AI returned empty response')
-      throw new Error('AI returned empty response')
-    }
-    
+    console.log('✅ Model call succeeded')
+    const text = result.text
     console.log('📝 AI Response length:', text.length)
     
     // Parse structured response, with a text-parser fallback for older model/action behavior.
     const parsed = parseReviewResponse(text)
     console.log('✅ Successfully parsed AI response')
+    if (secretIssues.length) {
+      // Credentials were removed before the model saw the diff, so add the findings here.
+      parsed.issues = [...secretIssues, ...parsed.issues]
+      if (parsed.overall_risk !== 'critical') parsed.overall_risk = 'critical'
+    }
     console.log(`📊 Found ${parsed.issues.length} issues with overall risk: ${parsed.overall_risk}`)
 
     // 3) Persist report for auditors (includes both raw text and parsed structure)
@@ -763,8 +869,16 @@ function printLocalSummary(parsed, reportPath, report = null) {
       parsed: parsed,
       timestamp: new Date().toISOString(),
       model: AI_MODEL,
+      provider: AI_PROVIDER,
+      model_options: {
+        ...result.usedParams,
+        removed_by_compatibility_retry: result.removedParams,
+        skipped_by_model_capabilities: result.skippedParams,
+      },
+      usage: result.usage,
       mode: isLocalMode ? 'local' : 'github-action',
       diff_metadata: diffMetadata,
+      redactions: redaction.redactions,
     }
     fs.writeFileSync(reportPath, JSON.stringify(fullReport, null, 2))
     console.log(`AI review report written to: ${reportPath}`)
@@ -784,7 +898,19 @@ function printLocalSummary(parsed, reportPath, report = null) {
         issue_number: reviewContext.prNumber,
         per_page: 100,
       })
-      const botComment = allComments.find(c => c.body?.includes(marker))
+      const earlierReviews = allComments.filter(comment => comment.body?.startsWith(marker + '\n'))
+      let botComment
+      if (earlierReviews.length) {
+        // User tokens identify their author via /user. The Actions installation
+        // token cannot use that endpoint and posts as github-actions[bot].
+        try {
+          const { data: user } = await octo.users.getAuthenticated()
+          botComment = earlierReviews.find(comment => comment.user?.login === user.login)
+        } catch (error) {
+          if (error.status !== 403) throw error
+          botComment = earlierReviews.find(comment => comment.user?.login === 'github-actions[bot]' && comment.user.type === 'Bot')
+        }
+      }
 
       if (botComment) {
         await octo.issues.updateComment({

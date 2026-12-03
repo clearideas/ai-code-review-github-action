@@ -1,5 +1,5 @@
 name: 'AI Code Review'
-description: 'Automated AI-powered code review using OpenAI GPT models'
+description: 'Automated AI-powered code review using OpenAI or Anthropic models'
 author: 'Clear Ideas Incorporated'
 
 branding:
@@ -12,13 +12,21 @@ inputs:
     required: true
   
   openai_api_key:
-    description: 'OpenAI API key for AI model access'
-    required: true
-  
-  ai_model:
-    description: 'OpenAI model to use for code review'
+    description: 'OpenAI API key. Required when the review runs on an OpenAI model'
     required: false
-    default: gpt-5.5
+
+  anthropic_api_key:
+    description: 'Anthropic API key. Required when the review runs on a Claude model'
+    required: false
+
+  ai_provider:
+    description: 'Model provider: openai or anthropic. When empty, Claude models (claude-*) use Anthropic and everything else uses OpenAI'
+    required: false
+
+  ai_model:
+    description: 'Review model, such as gpt-6-luna or claude-sonnet-5-5'
+    required: false
+    default: gpt-6-luna
   
   max_diff_chars:
     description: 'Maximum number of characters in diff to send to AI'

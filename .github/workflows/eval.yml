@@ -1,0 +1,51 @@
+name: Review quality evaluation
+
+# Runs the action against a real model over the planted-defect corpus in
+# test/eval/cases.mjs. Costs API credits, so it is manual-only. Run it before
+# and after changing the prompt, model default, schema, diff formatting or
+# redaction, and compare the numbers.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'ai_model to evaluate (blank = action.yml default; claude-* models use the ANTHROPIC_API_KEY secret)'
+        required: false
+        default: ''
+      runs:
+        description: 'Runs per case (>=3 to measure stability)'
+        required: false
+        default: '3'
+      min_recall:
+        description: 'Fail if recall is below this'
+        required: false
+        default: '0.7'
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - run: npm ci
+      - name: Evaluate
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          EVAL_MODEL: ${{ inputs.model }}
+          EVAL_RUNS: ${{ inputs.runs }}
+          EVAL_MIN_RECALL: ${{ inputs.min_recall }}
+        run: |
+          args=(--runs "$EVAL_RUNS" --min-recall "$EVAL_MIN_RECALL" --max-false-block 0.34)
+          if [ -n "$EVAL_MODEL" ]; then args+=(--model "$EVAL_MODEL"); fi
+          npm run eval -- "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-results
+          path: test/eval/results/

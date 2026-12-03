@@ -1,0 +1,89 @@
+{
+  "model": "claude-golden",
+  "max_tokens": 4321,
+  "system": "Review this pull request from unified diffs only. Assume type checks, linting, and formatting already passed.\n\nFlag only high-confidence issues that can cause production bugs, security exposure, data loss/corruption, crashes, or clear runtime/build failures visible in the diff.\n\nGood findings include:\n- Logic errors, wrong conditions, off-by-one mistakes, race/resource problems, infinite loops, and serious performance hotspots.\n- SQL/NoSQL injection, XSS, hardcoded secrets, insecure randomness, auth/authz bypasses, and unsafe trust boundaries.\n- Critical missing validation/error handling only when it can corrupt data, expose data, or crash an important path.\n- Missing imports/undefined symbols only when the changed lines clearly introduce a new symbol that is not imported, declared, auto-imported, globally available, or namespace-qualified.\n- Repo convention violations only when the repo-specific instructions explicitly say they matter.\n\nDo not report style, formatting, naming, missing tests/docs, refactors, theoretical risks, type-only issues, unused code, or anything standard linters/type checkers should catch.\n\nUse conservative severities:\n- security: active vulnerability or data exposure.\n- critical: immediate production failure or data loss.\n- high: serious incorrect behavior or likely crash.\n- medium: intermittent failure or degraded functionality.\n- low/info: rare edge cases or useful non-blocking observations.\n\nPrefer repo-specific instructions over generic assumptions. Combine duplicate root causes. Return all distinct high-confidence findings, or an empty issues array if the diff looks safe. Return only JSON matching the schema.\n\nRepository-specific review instructions:\nRoutes receive validated params.\nNever flag missing tests.\n",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Pull Request Title: Add user lookup endpoint\n\nPull Request Description:\nAdds GET /users/:id.\n\nFixes #12.\n\nUnified Diff (truncated if large):\n\n--- a/src/users.js\n+++ b/src/users.js\n@@ -0,0 +1,5 @@\n+const users = require('./db')\n+module.exports = (req, res) => {\n+  const user = users.find(u => u.id === req.params.id)\n+  res.json({ name: user.name })\n+}\n\n--- a/src/routes.js\n+++ b/src/routes.js\n@@ -3,1 +3,2 @@\napp.get('/health', health)\n+app.get('/users/:id', require('./users'))\n\n"
+    }
+  ],
+  "thinking": {
+    "type": "adaptive"
+  },
+  "output_config": {
+    "effort": "low",
+    "format": {
+      "type": "json_schema",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "string",
+            "description": "Brief encouraging summary of the review outcome."
+          },
+          "overall_risk": {
+            "type": "string",
+            "description": "{enum: [\"low\",\"medium\",\"high\",\"critical\"]}"
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "file": {
+                  "type": "string"
+                },
+                "line": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "severity": {
+                  "type": "string",
+                  "description": "{enum: [\"info\",\"low\",\"medium\",\"high\",\"critical\",\"security\"]}"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "suggestion": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tags": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "description": "{items: {\"type\":\"string\"}}"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "file",
+                "line",
+                "severity",
+                "title",
+                "detail",
+                "suggestion",
+                "tags"
+              ]
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "summary",
+          "overall_risk",
+          "issues"
+        ]
+      }
+    }
+  }
+}

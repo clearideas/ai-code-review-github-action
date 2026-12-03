@@ -33,6 +33,11 @@ jobs:
       - name: Build action
         run: npm run build
 
+      - name: Verify committed action bundle
+        run: |
+          git ls-files --error-unmatch dist/index.js
+          git diff --exit-code --stat -- dist/index.js
+
       - name: Create Release Archive
         run: |
           # Create a tarball for the action
