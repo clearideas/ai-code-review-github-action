@@ -15,7 +15,7 @@
         "eval:dry": "node test/eval/run-eval.mjs --dry-run"
     },
     "dependencies": {
-        "@anthropic-ai/sdk": "^1.3.0",
+        "@anthropic-ai/sdk": "^1.14.0",
         "@octokit/rest": "^20.0.2",
         "openai": "^4.57.0"
     },
@@ -30,7 +30,7 @@
     ],
     "license": "MIT",
     "devDependencies": {
-        "esbuild": "^0.25.9",
+        "esbuild": "^0.28.2",
         "js-yaml": "^4.1.0"
     }
 }
