@@ -44,7 +44,7 @@ jobs:
           args=(--runs "$EVAL_RUNS" --min-recall "$EVAL_MIN_RECALL" --max-false-block 0.34)
           if [ -n "$EVAL_MODEL" ]; then args+=(--model "$EVAL_MODEL"); fi
           npm run eval -- "${args[@]}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: eval-results
